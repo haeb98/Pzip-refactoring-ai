@@ -1,0 +1,42 @@
+# https://mlflow.org/docs/latest/docker.html#
+services:
+  db:
+    image: mysql:8.0
+    container_name: mysql
+    environment:
+      MYSQL_ROOT_PASSWORD: rootpassword
+      MYSQL_DATABASE: mlflow
+    ports:
+      - "3306:3306"
+    volumes:
+      - ./db_data:/var/lib/mysql
+    healthcheck:
+      test: [ "CMD-SHELL", "mysqladmin ping -h localhost -prootpassword || exit 1" ]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  mlflow:
+    image: ghcr.io/mlflow/mlflow:v3.3.2
+    container_name: mlflow
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "5001:5000"
+    volumes:
+      - ./mlflow_data:/mlflow
+    environment:
+      - GIT_PYTHON_REFRESH=quiet
+    command:
+      - /bin/sh
+      - -lc
+      - |
+        pip install -q pymysql cryptography && \
+        exec mlflow server \
+          --backend-store-uri mysql+pymysql://root:rootpassword@db/mlflow \
+          --serve-artifacts \
+          --artifacts-destination /mlflow/artifacts \
+          --host 0.0.0.0 \
+          --port 5000 \
+          --uvicorn-opts "--host=0.0.0.0 --proxy-headers"
