@@ -104,12 +104,12 @@ class FocalLoss(nn.Module):
         except RuntimeError as e:
             if "MPS" in str(e) or "Placeholder storage" in str(e):
                 ce_cpu = F.cross_entropy(
-                    logits.detach().cpu(),
-                    targets.detach().cpu(),
-                    weight=(alpha.detach().cpu() if alpha is not None else None),
+                    logits.to("cpu"),
+                    targets.to("cpu"),
+                    weight=(alpha.to("cpu") if alpha is not None else None),
                     reduction="none",
                 )
-                ce = ce_cpu.to(dev)
+                ce = ce_cpu.to(dev)  # 그래프 유지
             else:
                 raise
 
@@ -122,6 +122,21 @@ class FocalLoss(nn.Module):
 # Custom Trainer (robust compute_loss)
 # -----------------------------
 class MyTrainer(Trainer):
+    def __init__(
+            self,
+            *args,
+            class_weights: torch.Tensor | None = None,
+            use_focal: bool = True,
+            focal_gamma: float = 2.0,
+            weighted_sampler=None,
+            **kwargs,
+    ):
+        super().__init__(*args, **kwargs)
+        self.class_weights = class_weights
+        self.use_focal = bool(use_focal)
+        self.focal_gamma = float(focal_gamma)
+        self.weighted_sampler = weighted_sampler
+
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None, **kwargs):
         labels = inputs.get("labels")
         if labels is None and "label" in inputs:
@@ -137,21 +152,26 @@ class MyTrainer(Trainer):
         outputs = model(**model_inputs)
         logits = outputs.logits.float()
 
-        if self.args.use_focal:
-            loss = FocalLoss(gamma=self.args.focal_gamma, alpha=self.args.ce_class_weights)(logits, labels)
+        cw = self.class_weights
+        if isinstance(cw, torch.Tensor):
+            cw = cw.to(logits.device, dtype=torch.float32)  # <-- 핵심: 가중치도 같은 디바이스로
+
+        if self.use_focal:
+            # FocalLoss 내부에서도 alpha를 dev로 옮기지만, 여기서 옮겨놔도 문제 없음(이중 이동 OK)
+            loss = FocalLoss(gamma=self.focal_gamma, alpha=cw)(logits, labels)
         else:
-            loss = F.cross_entropy(logits, labels, weight=self.args.ce_class_weights)
+            loss = F.cross_entropy(logits, labels, weight=cw)
 
         return (loss, outputs) if return_outputs else loss
 
     # Optional: honor a WeightedRandomSampler if provided via args
     def get_train_dataloader(self):
-        if getattr(self.args, "weighted_sampler", None) is None:
+        if self.weighted_sampler is None:
             return super().get_train_dataloader()
         return DataLoader(
             self.train_dataset,
             batch_size=self.args.train_batch_size,
-            sampler=self.args.weighted_sampler,
+            sampler=self.weighted_sampler,
             collate_fn=self.data_collator,
             drop_last=self.args.dataloader_drop_last,
             num_workers=self.args.dataloader_num_workers,
@@ -161,6 +181,20 @@ class MyTrainer(Trainer):
 # -----------------------------
 # Utilities
 # -----------------------------
+
+# --- Utilities: imbalance helpers ---
+def compute_class_weights(train_labels: np.ndarray, num_classes: int = 3) -> np.ndarray:
+    counts = np.bincount(train_labels, minlength=num_classes)
+    weights = (1.0 / (counts + 1e-6))
+    return weights / weights.mean()  # 평균 1로 정규화
+
+
+def build_weighted_sampler(train_labels: np.ndarray, class_weights: np.ndarray):
+    sample_weights = class_weights[train_labels]
+    return WeightedRandomSampler(weights=sample_weights,
+                                 num_samples=len(sample_weights),
+                                 replacement=True)
+
 
 def set_seed_all(seed: int):
     random.seed(seed)
@@ -175,7 +209,7 @@ def build_argparser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser()
     # Data
     p.add_argument("--data_csv", type=str, default="data/df_taste.csv")
-    p.add_argument("--text_col", type=str, default="product_name")
+    p.add_argument("--text_col", type=str, default="clean_review")
     p.add_argument("--label_col", type=str, default="taste_score")
     p.add_argument("--test_size", type=float, default=0.2)
 
@@ -199,7 +233,7 @@ def build_argparser() -> argparse.ArgumentParser:
     # Paths & MLflow
     p.add_argument("--output_dir", type=str, default="models/taste_bert")
     p.add_argument("--experiment", type=str, default="taste_bert")
-    p.add_argument("--tracking_uri", type=str, default=os.getenv("MLFLOW_TRACKING_URI", "file:./mlruns"))
+    # p.add_argument("--tracking_uri", type=str, default=os.getenv("MLFLOW_TRACKING_URI", "file:./mlruns"))
     p.add_argument("--run_name", type=str, default=None)
     p.add_argument("--log_pipeline", type=lambda x: str(x).lower() in {"1", "true", "t", "yes", "y"}, default=True)
     p.add_argument("--nested_pipeline_run", type=lambda x: str(x).lower() in {"1", "true", "t", "yes", "y"},
@@ -217,7 +251,7 @@ def main():
     set_seed_all(args.seed)
 
     # 1) Load data
-    df = pd.read_csv(args.data_csv)
+    df = pd.read_csv(args.data_csv, usecols=[args.text_col, args.label_col])
     assert args.text_col in df.columns, f"TEXT_COL '{args.text_col}' not in columns: {list(df.columns)}"
     assert args.label_col in df.columns, f"LABEL_COL '{args.label_col}' not in columns: {list(df.columns)}"
 
@@ -241,9 +275,11 @@ def main():
     def tok_fn(batch):
         return tokenizer(batch[args.text_col], truncation=True, max_length=args.max_length)
 
-    keep_cols = [args.text_col, args.label_col]
-    to_remove = [c for c in ds["train"].column_names if c not in keep_cols]
-    encoded = ds.map(tok_fn, batched=True, remove_columns=to_remove)
+    # 토크나이즈 하면서 문자열 컬럼을 제거(= collator/Trainer에 숫자 텐서만 전달)
+    cols_to_keep = [args.label_col]
+    remove_cols = [c for c in ds["train"].column_names if c not in cols_to_keep]
+
+    encoded = ds.map(tok_fn, batched=True, remove_columns=remove_cols)
     if args.label_col != "label":
         encoded = encoded.rename_column(args.label_col, "label")
 
@@ -252,19 +288,12 @@ def main():
     # 4) Class weights & optional sampler
     train_labels = np.array(encoded["train"]["label"])  # already int encoded 0..2
     class_counts = np.bincount(train_labels, minlength=3)
-    class_weights = (1.0 / (class_counts + 1e-6))
-    class_weights = class_weights / class_weights.sum() * 3.0
+    class_weights_np = compute_class_weights(train_labels, num_classes=3)
     print("class_counts:", class_counts)
-    print("class_weights:", class_weights)
+    print("class_weights:", class_weights_np)
 
-    weighted_sampler = None
-    if args.use_sampler:
-        sample_weights = class_weights[train_labels]
-        weighted_sampler = WeightedRandomSampler(
-            weights=sample_weights,
-            num_samples=len(sample_weights),
-            replacement=True,
-        )
+    weighted_sampler = build_weighted_sampler(train_labels, class_weights_np) if args.use_sampler else None
+    class_weights_t = torch.tensor(class_weights_np, dtype=torch.float32)  # 디바이스 이동은 로스 내부에서 처리
 
     # 5) Model
     id2label = {0: "0", 1: "1", 2: "2"}
@@ -275,8 +304,8 @@ def main():
         id2label=id2label,
         label2id=label2id,
     )
-    device = torch.device("mps") if torch.backends.mps.is_available() else torch.device("cpu")
-    model.to(device)
+    # device = torch.device("mps") if torch.backends.mps.is_available() else torch.device("cpu")
+    # model.to(device)
 
     # 6) Metrics
     acc_metric = evaluate.load("accuracy")
@@ -293,13 +322,21 @@ def main():
     out_dir = os.path.join(args.output_dir, f"run_{timestamp}")
     os.makedirs(out_dir, exist_ok=True)
 
+    from transformers import __version__ as tr_ver
+    from packaging import version
+
+    if version.parse(tr_ver) >= version.parse("4.46.0"):
+        eval_kwargs = {"eval_strategy": "steps"}  # 신식 키
+    else:
+        eval_kwargs = {"evaluation_strategy": "steps"}  # 구식 키
+
     training_args = TrainingArguments(
         output_dir=out_dir,
         learning_rate=args.lr,
         per_device_train_batch_size=args.batch_size,
         per_device_eval_batch_size=args.batch_size,
         num_train_epochs=args.epochs,
-        evaluation_strategy="steps",
+        **eval_kwargs,
         eval_steps=args.eval_steps,
         save_steps=args.save_steps,
         save_total_limit=2,
@@ -308,17 +345,12 @@ def main():
         greater_is_better=True,
         logging_steps=max(1, args.eval_steps // 4),
         report_to=["mlflow"],
-        no_cuda=True,  # Mac: no CUDA; we move model to MPS manually
+        no_cuda=False,
         dataloader_num_workers=0,  # safer with tokenizers & macOS
         remove_unused_columns=True,
         seed=args.seed,
+        dataloader_pin_memory=False,
     )
-
-    # attach custom knobs for trainer use
-    training_args.use_focal = bool(args.use_focal)
-    training_args.focal_gamma = float(args.focal_gamma)
-    training_args.ce_class_weights = torch.tensor(class_weights, dtype=torch.float32, device=device)
-    training_args.weighted_sampler = weighted_sampler
 
     trainer = MyTrainer(
         model=model,
@@ -329,14 +361,49 @@ def main():
         data_collator=collator,
         compute_metrics=compute_metrics,
         callbacks=[EarlyStoppingCallback(early_stopping_patience=3)],
+        class_weights=class_weights_t,
+        use_focal=args.use_focal,
+        focal_gamma=args.focal_gamma,
+        weighted_sampler=weighted_sampler,
     )
 
+    print("trainer device =", trainer.args.device)
+    print("model device   =", next(trainer.model.parameters()).device)
+
     # 8) MLflow setup
-    mlflow.set_tracking_uri(args.tracking_uri)
-    mlflow.set_experiment(args.experiment)
+    mlflow.set_tracking_uri(os.getenv("MLFLOW_TRACKING_URI", "http://localhost:5001"))
+    mlflow.set_experiment("taste_bert_test")
+
+    current_uri = mlflow.get_tracking_uri()
+    print(f"Current Tracking URI: {current_uri}")
+
+    experiment = mlflow.get_experiment_by_name("taste_bert_test")
+    print(f"Experiment ID: {experiment.experiment_id}")
+    print(f"Experiment Name: {experiment.name}")
+    print(f"Artifact Location: {experiment.artifact_location}")
+    print(f"Lifecycle Stage: {experiment.lifecycle_stage}")
 
     run_name = args.run_name or f"train_{timestamp}"
     with mlflow.start_run(run_name=run_name):  # Parent run so Trainer logs to this run
+        print("Artifact URI:", mlflow.get_artifact_uri())
+        # mlflow.log_params({
+        #     "base_model": args.base_model,
+        #     "max_length": args.max_length,
+        #     "epochs": args.epochs,
+        #     "batch_size": args.batch_size,
+        #     "lr": args.lr,
+        #     "eval_steps": args.eval_steps,
+        #     "save_steps": args.save_steps,
+        #     "use_focal": bool(args.use_focal),
+        #     "focal_gamma": float(args.focal_gamma),
+        #     "use_sampler": bool(args.use_sampler),
+        #     "output_dir": str(args.output_dir),
+        # })
+
+        # 클래스 분포/가중치도 참고용으로 남기기(숫자는 param 제한으로 문자열 캐스팅)
+        mlflow.log_param("class_counts", ",".join(map(str, class_counts.tolist())))
+        mlflow.log_param("class_weights", ",".join(f"{w:.6f}" for w in class_weights_np.tolist()))
+
         print(f"Active MLflow run: {mlflow.active_run().info.run_id}")
         result = trainer.train()
         print("Training finished.")
@@ -356,17 +423,25 @@ def main():
 
         # Optionally log Transformers pipeline to (nested) run
         if args.log_pipeline:
-            from transformers import TextClassificationPipeline
+            # from transformers import TextClassificationPipeline
+            from transformers import pipeline
             with mlflow.start_run(run_name="pipeline_log", nested=bool(args.nested_pipeline_run)):
-                text_cls = TextClassificationPipeline(model=trainer.model, tokenizer=tokenizer, device=-1)
+                # text_cls = TextClassificationPipeline(model=trainer.model, tokenizer=tokenizer)
+                pipe = pipeline(task="text-classification", model=trainer.model, tokenizer=tokenizer)
                 mlflow.transformers.log_model(
-                    transformers_model=text_cls,
+                    transformers_model=pipe,
                     artifact_path="model",
-                    input_example=["예시 문장입니다."],
+                    task="text-classification",
+                    input_example={"text": ["예시 문장입니다."]},
+                    pip_requirements=[
+                        "transformers==4.47.1",
+                        "torch==2.8.0",
+                        "accelerate==1.10.1"
+                    ]
                 )
-                print("Logged pipeline model to MLflow (nested=", args.nested_pipeline_run, ")")
+                print("Logged pipeline model")
 
-    print("All done. View runs with: mlflow ui --port 5000")
+    print("All done.")
 
 
 if __name__ == "__main__":
