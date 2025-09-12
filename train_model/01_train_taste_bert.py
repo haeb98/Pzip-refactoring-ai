@@ -27,7 +27,7 @@ python train_model/01_train_taste_bert.py \
   --data_csv data/df_taste.csv \
   --text_col product_name \
   --label_col taste_score \
-  --experiment taste_bert_test \
+  --experiment taste_bert_test_v2 \
   --output_dir models/taste_bert_klue_base \
   --use_focal true --gamma 2.0 --use_sampler false
 
@@ -295,6 +295,9 @@ def main():
     weighted_sampler = build_weighted_sampler(train_labels, class_weights_np) if args.use_sampler else None
     class_weights_t = torch.tensor(class_weights_np, dtype=torch.float32)  # 디바이스 이동은 로스 내부에서 처리
 
+    if args.use_sampler:
+        class_weights_t = None
+
     # 5) Model
     id2label = {0: "0", 1: "1", 2: "2"}
     label2id = {v: k for k, v in id2label.items()}
@@ -372,16 +375,30 @@ def main():
 
     # 8) MLflow setup
     mlflow.set_tracking_uri(os.getenv("MLFLOW_TRACKING_URI", "http://localhost:5001"))
-    mlflow.set_experiment("taste_bert_test")
+    mlflow.set_experiment("taste_bert_test_v2")
 
     current_uri = mlflow.get_tracking_uri()
     print(f"Current Tracking URI: {current_uri}")
 
-    experiment = mlflow.get_experiment_by_name("taste_bert_test")
+    experiment = mlflow.get_experiment_by_name("taste_bert_test_v2")
     print(f"Experiment ID: {experiment.experiment_id}")
     print(f"Experiment Name: {experiment.name}")
     print(f"Artifact Location: {experiment.artifact_location}")
     print(f"Lifecycle Stage: {experiment.lifecycle_stage}")
+
+    from mlflow.entities import SpanType
+
+    # 함수 단위 추적 (데코레이터)
+    @mlflow.trace(span_type=SpanType.TOOL)  # TOOL/AGENT 등 스팬 타입 지정
+    def run_validation_predict(trainer, encoded_val):
+        return trainer.predict(encoded_val)
+
+    @mlflow.trace(span_type=SpanType.TOOL)
+    def compute_confmat_and_report(y_true, y_pred):
+        from sklearn.metrics import confusion_matrix, classification_report
+        cm = confusion_matrix(y_true, y_pred, labels=[0, 1, 2]).tolist()
+        report = classification_report(y_true, y_pred, labels=[0, 1, 2], output_dict=True)
+        return {"confusion_matrix": cm, "report": report}
 
     run_name = args.run_name or f"train_{timestamp}"
     with mlflow.start_run(run_name=run_name):  # Parent run so Trainer logs to this run
@@ -414,6 +431,64 @@ def main():
         for k, v in metrics.items():
             mlflow.log_metric(k, float(v) if isinstance(v, (int, float)) else float(v))
 
+        from sklearn.metrics import confusion_matrix, classification_report
+        import matplotlib.pyplot as plt
+        import json
+
+        # 1) 검증셋 예측
+        pred_out = trainer.predict(encoded["validation"])
+        y_true = pred_out.label_ids
+        y_pred = np.argmax(pred_out.predictions, axis=1)
+
+        # 2) 혼동행렬 계산/그림 저장 & 로깅
+        cm = confusion_matrix(y_true, y_pred, labels=[0, 1, 2])
+        fig, ax = plt.subplots(figsize=(4, 4), dpi=150)
+        im = ax.imshow(cm, interpolation="nearest")
+        ax.set_title("Confusion matrix")
+        ax.set_xticks([0, 1, 2]);
+        ax.set_yticks([0, 1, 2])
+        ax.set_xlabel("Pred");
+        ax.set_ylabel("True")
+        for i in range(3):
+            for j in range(3):
+                ax.text(j, i, cm[i, j], ha="center", va="center")
+        fig.tight_layout()
+
+        mlflow.log_figure(fig, "plots/confusion_matrix.png")
+        plt.close(fig)
+
+        # 3) classification report (per-class F1 등) 저장 & 로깅
+        report = classification_report(y_true, y_pred, labels=[0, 1, 2], output_dict=True)
+        # per-class F1을 metric으로도 남기기
+        for cls in ["0", "1", "2"]:
+            mlflow.log_metric(f"f1_class_{cls}", float(report[cls]["f1-score"]))
+
+        # 전체 리포트를 JSON으로 artifact로 남기기
+        rep_path = os.path.join(out_dir, "classification_report.json")
+        with open(rep_path, "w", encoding="utf-8") as f:
+            json.dump(report, f, ensure_ascii=False, indent=2)
+        mlflow.log_artifact(rep_path, artifact_path="reports")
+
+        # 4) 예측 미리보기 CSV (원문 텍스트 포함)
+        #   * 토크나이즈 전에 만든 raw Dataset 'ds'로 텍스트를 가져온다
+        val_texts = ds["validation"][args.text_col]
+        preview_rows = min(50, len(val_texts))
+        preview_path = os.path.join(out_dir, "val_preds_preview.csv")
+        pd.DataFrame({
+            "text": val_texts[:preview_rows],
+            "y_true": y_true[:preview_rows],
+            "y_pred": y_pred[:preview_rows],
+        }).to_csv(preview_path, index=False)
+        mlflow.log_artifact(preview_path, artifact_path="predictions")
+
+        with mlflow.start_span(name="validation_inference", span_type=SpanType.TOOL) as span:
+            span.set_inputs({"num_samples": len(y_true)})
+            span.set_outputs({"preview_preds": y_pred[:5].tolist()})
+
+        with mlflow.start_span(name="validation_metrics", span_type=SpanType.TOOL) as span:
+            out = compute_confmat_and_report(y_true, y_pred)
+            span.set_outputs({"macro_f1": float(out["report"]["macro avg"]["f1-score"])})
+
         # Save local model artifacts
         save_dir = os.path.join(out_dir, "final_model")
         os.makedirs(save_dir, exist_ok=True)
@@ -421,25 +496,27 @@ def main():
         tokenizer.save_pretrained(save_dir)
         print("Saved model to:", save_dir)
 
-        # Optionally log Transformers pipeline to (nested) run
-        if args.log_pipeline:
-            # from transformers import TextClassificationPipeline
-            from transformers import pipeline
-            with mlflow.start_run(run_name="pipeline_log", nested=bool(args.nested_pipeline_run)):
-                # text_cls = TextClassificationPipeline(model=trainer.model, tokenizer=tokenizer)
-                pipe = pipeline(task="text-classification", model=trainer.model, tokenizer=tokenizer)
-                mlflow.transformers.log_model(
-                    transformers_model=pipe,
-                    artifact_path="model",
-                    task="text-classification",
-                    input_example={"text": ["예시 문장입니다."]},
-                    pip_requirements=[
-                        "transformers==4.47.1",
-                        "torch==2.8.0",
-                        "accelerate==1.10.1"
-                    ]
-                )
-                print("Logged pipeline model")
+        # ① transformers.log_model 대신, 폴더 통째로 올리기
+        mlflow.log_artifacts(save_dir, artifact_path="model_hf")
+        print("Logged HF model folder as artifacts under 'model_hf/'")
+
+        # ②(선택) 어디에 저장됐는지 바로 확인
+        print("Artifact URI (model_hf):", mlflow.get_artifact_uri("model_hf"))
+
+        # # Optionally log Transformers pipeline to (nested) run
+        # if args.log_pipeline:
+        #     from transformers import TextClassificationPipeline
+        #     # from transformers import pipeline
+        #     with mlflow.start_run(run_name="pipeline_log", nested=bool(args.nested_pipeline_run)):
+        #         text_cls = TextClassificationPipeline(model=trainer.model, tokenizer=tokenizer)
+        #         # pipe = pipeline(task="text-classification", model=trainer.model, tokenizer=tokenizer)
+        #         mlflow.transformers.log_model(
+        #             transformers_model=text_cls,
+        #             artifact_path="model",
+        #             task="text-classification",
+        #             input_example={"text": ["예시 문장입니다."]},
+        #         )
+        #         print("Logged pipeline model")
 
     print("All done.")
 
