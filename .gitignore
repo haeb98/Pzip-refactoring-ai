@@ -37,7 +37,7 @@ models/
 *.safetensors
 
 # 데이터: 원본/중간 산출물은 보통 제외
-data/
+mlflow_data/
 !data/.gitkeep
 
 # (작은 샘플만 유지하고 싶으면 예: !data/sample.csv)

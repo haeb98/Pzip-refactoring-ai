@@ -25,7 +25,7 @@ Run example
 -----------
 python train_model/01_train_taste_bert.py \
   --data_csv data/df_taste.csv \
-  --text_col product_name \
+  --text_col clean_review \
   --label_col taste_score \
   --experiment taste_bert_test_v2 \
   --output_dir models/taste_bert_klue_base \
